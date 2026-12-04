@@ -1,28 +1,23 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>STARFALL SURVEY — chart the Vireo Reach</title>
+<link rel="icon" href="data:,">
+<title>STARFALL SURVEY: THE LONG REACH</title>
 <style>
   html, body {
-    margin: 0;
-    padding: 0;
-    background: #04050c;
-    height: 100%;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-family: 'Segoe UI', system-ui, sans-serif;
+    margin: 0; padding: 0; height: 100%;
+    background: #04060f; overflow: hidden;
+    display: flex; align-items: center; justify-content: center;
+    font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
   }
-  #game {
-    width: min(1280px, 100vw);
-    height: min(720px, 56.25vw);
-    max-height: 100vh;
+  canvas {
+    width: min(100vw, calc(100vh * 16 / 9));
+    height: min(100vh, calc(100vw * 9 / 16));
     display: block;
-    background: #05070f;
+    box-shadow: 0 0 60px rgba(60, 120, 255, 0.25);
     cursor: crosshair;
-    box-shadow: 0 0 60px rgba(90, 120, 255, 0.25);
   }
 </style>
 </head>

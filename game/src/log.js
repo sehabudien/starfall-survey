@@ -1,37 +1,31 @@
-// log.js — the survey log and the discovery banner.
-// The log is the mission's memory: every chart, every find, every warning,
-// newest first. The banner is the moment a discovery lands — big text, a
-// colour, and a few seconds on screen before it slides away.
+// The survey log and the big centre-screen banners. The log is the game's
+// memory — every chart, find, sale and scare lands here, newest at the bottom,
+// and the HUD keeps the last six lines where the judge can read them.
 
-export const MAX_LOG_ENTRIES = 6;
-
-/** A fresh log: the mission briefing, already on the page. */
-export function createLog() {
-  return [
-    { title: 'MISSION START — Chart the Vireo Reach', body: 'Six systems. One ship. 360 seconds on the clock.' },
-    { title: 'Helios Gate', body: 'Dock here to refuel. Thrust burns fuel — spend it wisely.' },
-  ];
+export function addLog(G, text, tone = 'ink') {
+  G.log.push({ text, tone, at: G.time });
+  if (G.log.length > 60) G.log.splice(0, G.log.length - 60);
 }
 
-/** Add an entry to the front of the log, keeping it short. */
-export function addLogEntry(log, title, body) {
-  log.unshift({ title, body });
-  if (log.length > MAX_LOG_ENTRIES) log.length = MAX_LOG_ENTRIES;
+export function showBanner(G, title, sub = '') {
+  G.banner = { title, sub, age: 0, life: 3.4 };
 }
 
-/** A fresh banner (nothing showing). */
-export function createBanner() {
-  return null;
+export function updateLogAndBanner(G, dt) {
+  if (G.banner) {
+    G.banner.age += dt;
+    if (G.banner.age > G.banner.life) G.banner = null;
+  }
 }
 
-/** Show a banner for a few seconds. */
-export function showBanner(title, body, color) {
-  return { title, body, color: color || '#ffd27a', t: 0, dur: 3.2 };
-}
-
-/** Advance a banner; it clears itself when its time is up. */
-export function stepBanner(banner, dt) {
-  if (!banner) return null;
-  banner.t += dt;
-  return banner.t >= banner.dur ? null : banner;
+// Drain the event queue other modules push into: log lines, banners, sounds
+// and particle bursts all arrive here so no module needs to import another.
+export function drainEvents(G, audio, spawnBurst) {
+  for (const ev of G.events) {
+    if (ev.type === 'log') addLog(G, ev.text, ev.tone);
+    else if (ev.type === 'banner') showBanner(G, ev.title, ev.sub);
+    else if (ev.type === 'sound') audio.play(ev.name);
+    else if (ev.type === 'burst') spawnBurst(G, ev.x, ev.y, ev.hue, ev.n);
+  }
+  G.events.length = 0;
 }

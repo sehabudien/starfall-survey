@@ -1,90 +1,141 @@
-// scan.js — the survey scan: a pulse that answers.
-// Fire a scan and a ring rushes out from the ship. Anything it reaches talks
-// back: planets get charted, hidden sites reveal themselves with a ping, and
-// a star close by charts its whole system. A scan costs fuel and has a
-// cooldown, so you scan when it matters, not constantly.
+// The survey verb. A scan pulse rolls outward from the Kestrel; as the ring
+// front crosses a star, a planet or a hidden site, the chart answers — a ping,
+// a log line, sometimes a discovery that changes where you fly next.
 
-import {
-  SCAN_RANGE, SCAN_COST, SCAN_COOLDOWN, CHART_RANGE, PLANET_SCAN_RANGE,
-  SCORE_SITE, SCORE_ORE, FUEL_CACHE_BONUS,
-} from './config.js';
+import { SCAN, ECONOMY } from './config.js';
 import { dist } from './random.js';
-import { chartSystem, chartPlanetsInRange } from './planets.js';
+import { scanRadius } from './ship.js';
 
-/** Can the ship fire a scan right now? */
-export function canScan(state) {
-  return state.screen === 'play' && state.scanCooldown <= 0 && state.fuel >= SCAN_COST;
-}
-
-/**
- * Fire a scan. Spends fuel, starts the pulse, and resolves everything the
- * pulse reaches: systems, planets and sites. Returns true when a scan fired.
- */
-export function fireScan(state) {
-  if (!canScan(state)) return false;
-  state.fuel -= SCAN_COST;
-  state.scanCooldown = SCAN_COOLDOWN;
-  state.pulse = { r: 12, max: SCAN_RANGE, t: 0, dur: 1.1 };
-  state.stats.scans += 1;
-  state.audio.ping();
-
-  let gained = 0;
-
-  // A star in chart range charts its whole system.
-  for (const sys of state.world.systems) {
-    if (!sys.charted && dist(state.ship.x, state.ship.y, sys.x, sys.y) <= CHART_RANGE) {
-      gained += chartSystem(state, sys);
-    }
-  }
-
-  // Planets the pulse reaches get charted.
-  gained += chartPlanetsInRange(state, PLANET_SCAN_RANGE);
-
-  // Sites the pulse reaches are discovered.
-  for (const sys of state.world.systems) {
-    for (const site of sys.sites) {
-      if (site.found) continue;
-      if (dist(state.ship.x, state.ship.y, site.x, site.y) <= SCAN_RANGE) {
-        gained += discoverSite(state, site);
-      }
-    }
-  }
-
-  state.score += gained;
+export function fireScan(G) {
+  if (G.scanCooldown > 0 || G.ship.docked) return false;
+  G.scanCooldown = SCAN.cooldown;
+  G.pulses.push({
+    x: G.ship.x, y: G.ship.y, r: 8,
+    maxR: scanRadius(G.ship), answered: new Set(),
+  });
+  G.events.push({ type: 'sound', name: 'scan' });
   return true;
 }
 
-/**
- * Discover one site: mark it, log its flavour, pay the score, and apply its
- * special effect (the tanker refuels you, the lode hands you ore).
- * Returns the score gained.
- */
-export function discoverSite(state, site) {
-  site.found = true;
-  state.discoveries.push(site.name);
-  state.stats.discoveries += 1;
-  state.addLog(`DISCOVERY — ${site.name}`, site.flavor);
-  state.showBanner(`DISCOVERED: ${site.name}`, site.flavor, '#8affd1');
-  state.audio.discovery();
-  state.burst(site.x, site.y, site.kind === 'cache' ? '#ffd27a' : '#8affd1');
-
-  if (site.kind === 'cache') {
-    state.fuel = Math.min(100, state.fuel + FUEL_CACHE_BONUS);
-    state.addLog('Fuel transferred', `Tanker FT-9's reserves: +${FUEL_CACHE_BONUS} fuel.`);
+export function updatePulses(G, dt) {
+  for (const pulse of G.pulses) {
+    pulse.r += SCAN.ringSpeed * dt;
+    answerRing(G, pulse);
   }
-  if (site.kind === 'ore') {
-    state.ore += 10;
-    state.score += SCORE_ORE * 10;
-    state.addLog('Ore secured', 'Lode O-1 stowed in the hold: +10 ore.');
-  }
-  return SCORE_SITE;
+  G.pulses = G.pulses.filter((p) => p.r <= p.maxR + 40);
+  if (G.scanCooldown > 0) G.scanCooldown -= dt;
 }
 
-/** Advance the scan pulse; it fades out once it passes its range. */
-export function stepPulse(state, dt) {
-  if (!state.pulse) return;
-  state.pulse.t += dt;
-  const k = state.pulse.t / state.pulse.dur;
-  state.pulse.r = 12 + (state.pulse.max - 12) * Math.min(1, k);
-  if (k >= 1) state.pulse = null;
+// Everything the ring front has just reached gets charted or revealed.
+function answerRing(G, pulse) {
+  const { world, ship } = G;
+  for (const sys of world.systems) {
+    const key = 'sys:' + sys.name;
+    if (!sys.charted && !pulse.answered.has(key) && dist(pulse.x, pulse.y, sys.x, sys.y) <= pulse.r) {
+      pulse.answered.add(key);
+      sys.charted = true;
+      const done = world.systems.filter((s) => s.charted).length;
+      G.chartScore += ECONOMY.scoreSystem;
+      G.events.push({ type: 'sound', name: 'chart' });
+      G.events.push({ type: 'burst', x: sys.x, y: sys.y, hue: sys.hue, n: 42 });
+      G.events.push({ type: 'log', tone: 'gold', text: `System charted: ${sys.name} (${done}/8)` });
+      G.events.push({ type: 'banner', title: `SYSTEM CHARTED — ${sys.name}`, sub: `${done} of 8 systems on the chart` });
+    }
+    for (const p of sys.planets) {
+      const pk = 'pl:' + p.name;
+      if (!p.charted && !pulse.answered.has(pk) && dist(pulse.x, pulse.y, p.x, p.y) <= pulse.r) {
+        pulse.answered.add(pk);
+        p.charted = true;
+        G.chartScore += ECONOMY.scorePlanet;
+        G.events.push({ type: 'sound', name: 'ping' });
+        G.events.push({ type: 'log', tone: 'dim', text: `Planet ${p.name} charted (${sys.name})` });
+      }
+    }
+  }
+  for (const site of world.sites) {
+    if (site.found) continue;
+    const key = 'site:' + site.name;
+    if (!site.revealed && !pulse.answered.has(key) && dist(pulse.x, pulse.y, site.x, site.y) <= pulse.r) {
+      pulse.answered.add(key);
+      site.revealed = true;
+      G.events.push({ type: 'sound', name: 'ping' });
+      G.events.push({ type: 'log', tone: 'cyan', text: `Signal resolved: ${site.name} — marked on chart` });
+    }
+  }
+  void ship;
+}
+
+// Flying close to a site finds it, scanned or not. Rewards land at once and
+// usually rewrite the plan: fuel where there was none, survivors to deliver,
+// a probe that points at the next secret.
+export function checkDiscoveries(G) {
+  const { world, ship } = G;
+  for (const site of world.sites) {
+    if (site.found) continue;
+    const d = dist(ship.x, ship.y, site.x, site.y);
+    if (!site.revealed && d < 170) {
+      site.revealed = true;
+      G.events.push({ type: 'log', tone: 'cyan', text: `Signal resolved: ${site.name} — marked on chart` });
+    }
+    if (d < 92) claimDiscovery(G, site);
+  }
+}
+
+function claimDiscovery(G, site) {
+  const ship = G.ship;
+  site.found = true;
+  site.revealed = true;
+  G.discoveryScore += site.score;
+  const gains = [];
+  if (site.credits) { ship.credits += site.credits; gains.push(`+${site.credits} credits`); }
+  if (site.fuel) {
+    const got = Math.min(site.fuel, ship.fuelCap - ship.fuel);
+    ship.fuel += got;
+    gains.push(`+${Math.round(got)} fuel`);
+  }
+  if (site.ore) {
+    const got = Math.min(site.ore, ship.cargoCap - ship.ore);
+    ship.ore += got;
+    gains.push(`+${got} ore`);
+  }
+  if (site.kind === 'rescue') {
+    ship.survivorsAboard = true;
+    gains.push('survivors aboard — deliver to any station');
+  }
+  if (site.kind === 'probe') {
+    const next = nearestHiddenSite(G);
+    if (next) {
+      next.revealed = true;
+      gains.push(`${next.name} marked on chart`);
+    }
+  }
+  G.events.push({ type: 'sound', name: 'discovery' });
+  G.events.push({ type: 'burst', x: site.x, y: site.y, hue: 46, n: 54 });
+  G.events.push({ type: 'log', tone: 'gold', text: site.line });
+  G.events.push({
+    type: 'banner', title: `DISCOVERY — ${site.name}`,
+    sub: gains.length ? gains.join('  ·  ') : `+${site.score} survey credit`,
+  });
+}
+
+export function nearestHiddenSite(G) {
+  let best = null;
+  let bestD = Infinity;
+  for (const site of G.world.sites) {
+    if (site.found || site.revealed) continue;
+    const d = dist(G.ship.x, G.ship.y, site.x, site.y);
+    if (d < bestD) { bestD = d; best = site; }
+  }
+  return best;
+}
+
+export function nearestRevealedSite(G) {
+  let best = null;
+  let bestD = Infinity;
+  for (const site of G.world.sites) {
+    if (site.found || !site.revealed) continue;
+    const d = dist(G.ship.x, G.ship.y, site.x, site.y);
+    if (d < bestD) { bestD = d; best = site; }
+  }
+  return best;
 }

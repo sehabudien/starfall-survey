@@ -1,432 +1,426 @@
-// main.js — STARFALL SURVEY: the game itself.
-// State machine (title → play → win/lose), the fixed-step update, the render
-// loop, and the deterministic ?shot= staging the screenshots are taken from.
-// The ship flies with thrust and drift; the scan is the survey verb; fuel
-// and the mission clock make every route a decision.
+// STARFALL SURVEY: THE LONG REACH — state machine and heartbeat.
+// You are the survey ship SS Kestrel. Chart all eight systems of the Vireo
+// Reach before the mission clock dies: scan to reveal, mine to trade, upgrade
+// to go further, and mind the storms and the rocks. Deterministic world,
+// fixed-step simulation, ?auto=1 flies itself, ?shot=1..4 stages the stills.
 
-import {
-  VIEW_W, VIEW_H, START_FUEL, START_TIME, SCAN_COOLDOWN,
-  SCORE_TIME_BONUS, SCORE_FUEL_BONUS, MINE_RANGE, MINE_SPEED, MINE_MAX_SPEED,
-  STATION, GAME_NAME,
-} from './config.js';
-import { buildWorld, allPlanets } from './map.js';
-import { createShip, stepShip, shipSpeed, turnToward, angleTo } from './ship.js';
-import { createInput, bindKeyboard, bindMouse, autopilotInput } from './input.js';
-import { createLog, addLogEntry, showBanner, stepBanner } from './log.js';
-import { fireScan, stepPulse } from './scan.js';
-import { chartedPlanetCount } from './planets.js';
-import { render, screenToWorld } from './render.js';
-import {
-  createAudio, ensureAudio, setThrust, toggleMute,
-  sfxClick, sfxWin, sfxLose, sfxAlarm, sfxPing, sfxChart, sfxDiscovery,
-} from './audio.js';
-import { dist, clamp, wrapAngle } from './random.js';
+import { VIEW, WORLD, STEP, ECONOMY } from './config.js';
+import { makeRng, clamp, dist } from './random.js';
+import { buildWorld, advancePlanets, chartedSystems, foundSites } from './map.js';
+import { newShip, flyShip, shipSpeed } from './ship.js';
+import { fireScan, updatePulses, checkDiscoveries } from './scan.js';
+import { canDock, dock, undock, tradeActions } from './trade.js';
+import { newStorm, updateStorm, updateBelts } from './hazards.js';
+import { addLog, showBanner, updateLogAndBanner, drainEvents } from './log.js';
+import { makeAudio } from './audio.js';
+import { attachInput, humanControl, newAutopilot, autopilotControl } from './input.js';
+import { drawGame, spawnBurst, liveScore } from './render.js';
 
 const params = new URLSearchParams(location.search);
-const SHOT = params.get('shot'); // '1'..'4' — deterministic staged scenes
-const AUTO = params.get('auto') === '1'; // autopilot flies (headless playtest)
-const SEED = params.get('seed') || 'vireo-reach-1';
+const SHOT = params.get('shot');
+const AUTO = params.get('auto') === '1';
+const SPEED = clamp(parseFloat(params.get('speed') || '1') || 1, 1, 12);
 
 const canvas = document.getElementById('game');
 const ctx = canvas.getContext('2d');
-canvas.width = VIEW_W;
-canvas.height = VIEW_H;
+const audio = makeAudio();
 
-/** Build a fresh game state. */
-function createGame() {
-  const world = buildWorld(SEED);
-  const state = {
-    screen: 'title',
+let G = null;
+
+function newGame() {
+  const rng = makeRng(WORLD.seed ^ 0x9e3779b9);
+  G = {
+    world: buildWorld(),
+    ship: newShip(),
+    storm: newStorm(rng),
+    rng,
+    state: 'title',
     paused: false,
+    frozen: false,
     time: 0,
-    timeLeft: START_TIME,
-    fuel: START_FUEL,
-    ore: 0,
-    score: 0,
-    systemsCharted: 0,
-    discoveries: [],
-    world,
-    ship: createShip(world.station.x + 90, world.station.y),
-    log: createLog(),
+    clock: ECONOMY.missionSeconds,
+    chartScore: 0,
+    discoveryScore: 0,
+    log: [],
     banner: null,
-    pulse: null,
     particles: [],
+    pulses: [],
+    events: [],
+    pressed: [],
     scanCooldown: 0,
+    mineAcc: 0,
+    camera: { x: WORLD.w / 2, y: WORLD.h / 2 + 160 },
+    tradeList: [],
+    tradeRects: [],
+    tradeMsg: '',
     scanButton: null,
-    input: createInput(),
-    audio: createAudio(),
-    stats: { scans: 0, discoveries: 0, mined: 0, distance: 0 },
-    mining: false,
-    miningVeinOre: 0,
-    miningRate: 0,
-    planetCount: { charted: 0, total: 13 },
-    best: loadBest(),
-    loseReason: '',
-    alarmT: 0,
-    cam: { x: 0, y: 0 },
-    won: false,
+    auto: AUTO ? newAutopilot() : null,
+    best: Number(localStorage.getItem('starfall-survey-best') || 0),
+    finalScore: 0,
+    scoreRows: [],
+    endReason: '',
+    newBest: false,
+    lowFuelWarned: false,
   };
-  // Methods below use `this` so they keep working on whichever state object
-  // they are attached to (resetGame copies them onto the live state).
-  state.addLog = function (title, body) { addLogEntry(this.log, title, body); };
-  state.showBanner = function (title, body, color) {
-    this.banner = showBanner(title, body, color);
-  };
-  state.burst = function (x, y, color) {
-    for (let i = 0; i < 26; i++) {
-      const a = Math.random() * Math.PI * 2;
-      const sp = 40 + Math.random() * 160;
-      this.particles.push({
-        x, y,
-        vx: Math.cos(a) * sp,
-        vy: Math.sin(a) * sp,
-        life: 0.9,
-        maxLife: 0.9,
-        color,
-        size: 2 + Math.random() * 3,
-      });
+  attachInput(canvas, G);
+  addLog(G, 'SS Kestrel departing Helios Gate. Survey begins.', 'cyan');
+  addLog(G, 'Eight systems to chart. Scan [E] to reveal what hides.', 'dim');
+  addLog(G, 'Ore sells at stations. Fuel is dearer the further out you go.', 'dim');
+  return G;
+}
+
+function startRun() {
+  const keepAuto = G.auto;
+  newGame();
+  G.auto = keepAuto;
+  G.state = 'play';
+  audio.unlock();
+  showBanner(G, 'SURVEY THE VIREO REACH', 'chart all 8 systems before the clock dies');
+}
+
+function endRun(won, reason) {
+  G.state = won ? 'win' : 'lose';
+  G.endReason = reason;
+  const ship = G.ship;
+  const timeBonus = won ? Math.round(G.clock) * ECONOMY.scoreTimeBonus : 0;
+  const fuelBonus = Math.floor(ship.fuel) * ECONOMY.scoreFuelBonus;
+  const hullBonus = Math.round(ship.hull) * ECONOMY.scoreHullBonus;
+  const cargoValue = ship.ore * 10;
+  G.scoreRows = [
+    { label: `Systems & planets charted (${chartedSystems(G.world)}/8)`, value: G.chartScore },
+    { label: `Discoveries (${foundSites(G.world)}/20)`, value: G.discoveryScore },
+    { label: 'Credits in hand', value: ship.credits },
+    { label: 'Ore in hold', value: cargoValue },
+    { label: 'Time bonus', value: timeBonus },
+    { label: 'Fuel & hull bonus', value: fuelBonus + hullBonus },
+  ];
+  G.finalScore = G.scoreRows.reduce((sum, r) => sum + r.value, 0);
+  G.newBest = G.finalScore > G.best;
+  if (G.newBest) {
+    G.best = G.finalScore;
+    localStorage.setItem('starfall-survey-best', String(G.best));
+  }
+  audio.play(won ? 'win' : 'lose');
+}
+
+function handlePressed() {
+  const pressed = G.pressed.splice(0);
+  for (const code of pressed) {
+    if (code === 'KeyM') {
+      const muted = audio.toggleMute();
+      addLog(G, muted ? 'Sound off.' : 'Sound on.', 'dim');
+      continue;
     }
-  };
-  state.audio.ping = () => sfxPing(state.audio);
-  state.audio.chart = () => sfxChart(state.audio);
-  state.audio.discovery = () => sfxDiscovery(state.audio);
-  return state;
-}
-
-/** Reset the state for a new run (keeps the best score). */
-function resetGame(state) {
-  const best = state.best;
-  // The keyboard/mouse listeners close over the input object, and the audio
-  // object may hold a live AudioContext — keep both objects across a reset.
-  const input = state.input;
-  const audio = state.audio;
-  const fresh = createGame();
-  fresh.best = best;
-  // The methods use `this`, so copying them onto the live state is safe.
-  Object.keys(fresh).forEach((k) => {
-    state[k] = fresh[k];
-  });
-  state.input = input;
-  state.audio = audio;
-  input.left = input.right = input.thrust = input.brake = false;
-  input.scanQueued = input.pauseQueued = input.muteQueued = input.startQueued = false;
-  input.navTarget = null;
-}
-
-function loadBest() {
-  try {
-    return Number(window.localStorage.getItem('starfall-survey-best') || 0) || 0;
-  } catch (err) {
-    return 0;
-  }
-}
-
-function saveBest(state) {
-  if (state.score > state.best) state.best = Math.floor(state.score);
-  try {
-    window.localStorage.setItem('starfall-survey-best', String(state.best));
-  } catch (err) {
-    // Storage unavailable (sandboxed iframe) — best score just doesn't persist.
-  }
-}
-
-/** Start a run from the title screen. */
-function startGame(state) {
-  resetGame(state);
-  state.screen = 'play';
-  ensureAudio(state.audio);
-  sfxClick(state.audio);
-  state.addLog('Kestrel away', 'Survey ship SS Kestrel has left Helios Gate. Good hunting.');
-}
-
-/** The survey is complete: all six systems charted. */
-function winGame(state) {
-  state.screen = 'win';
-  state.won = true;
-  state.banner = null; // never let a discovery banner collide with the end screen
-  const timeBonus = Math.max(0, Math.ceil(state.timeLeft)) * SCORE_TIME_BONUS;
-  const fuelBonus = Math.ceil(state.fuel) * SCORE_FUEL_BONUS;
-  state.score += timeBonus + fuelBonus;
-  state.addLog('SURVEY COMPLETE', `All six systems charted. Time bonus +${timeBonus}, fuel bonus +${fuelBonus}.`);
-  saveBest(state);
-  setThrust(state.audio, 0);
-  sfxWin(state.audio);
-}
-
-/** The mission ends badly. */
-function loseGame(state, reason) {
-  state.screen = 'lose';
-  state.loseReason = reason;
-  state.banner = null; // never let a discovery banner collide with the end screen
-  state.addLog('MISSION FAILED', reason);
-  saveBest(state);
-  setThrust(state.audio, 0);
-  sfxLose(state.audio);
-}
-
-/** Steer toward a point with the same flags a player uses (nav-target assist). */
-function steerTo(ship, target, stopDist) {
-  const out = { left: false, right: false, thrust: false, brake: false };
-  const d = dist(ship.x, ship.y, target.x, target.y);
-  const speed = shipSpeed(ship);
-  if (d <= stopDist && speed < 60) return out;
-  const want = angleTo(ship, target.x, target.y);
-  const diff = wrapAngle(want - ship.angle);
-  const turn = turnToward(ship.angle, want, 0.08);
-  if (turn < 0) out.left = true;
-  if (turn > 0) out.right = true;
-  if (d < stopDist + 80 && speed > 140) {
-    out.brake = true;
-  } else if (d > stopDist && Math.abs(diff) < 0.6) {
-    out.thrust = true;
-  }
-  return out;
-}
-
-/** One tick of the playing state. `auto` drives the autopilot instead of the player. */
-function updatePlay(state, dt, auto) {
-  const input = state.input;
-  state.time += dt;
-  state.timeLeft -= dt;
-  if (state.scanCooldown > 0) state.scanCooldown -= dt;
-  state.planetCount = chartedPlanetCount(state.world);
-
-  // --- input: player, autopilot, or nav-target assist ---
-  let flags = { left: false, right: false, thrust: false, brake: false };
-  let wantScan = false;
-  if (auto) {
-    const ap = autopilotInput(state);
-    flags = ap;
-    wantScan = ap.scan;
-  } else {
-    flags.left = input.left;
-    flags.right = input.right;
-    flags.thrust = input.thrust;
-    flags.brake = input.brake;
-    wantScan = input.scanQueued;
-    // Mouse nav-target assist: steer when the player isn't holding keys.
-    if (input.navTarget && !input.left && !input.right && !input.thrust && !input.brake) {
-      const assist = steerTo(state.ship, input.navTarget, 70);
-      flags = assist;
-      if (dist(state.ship.x, state.ship.y, input.navTarget.x, input.navTarget.y) < 80) {
-        input.navTarget = null;
+    if (G.state === 'title' && (code === 'Enter' || code === 'Space')) { startRun(); continue; }
+    if ((G.state === 'win' || G.state === 'lose') && code === 'Enter') { startRun(); continue; }
+    if (G.state !== 'play') continue;
+    if (code === 'KeyP') { G.paused = !G.paused; continue; }
+    if (G.paused) continue;
+    if (code === 'KeyE' || code === 'Space') fireScan(G);
+    if (code === 'KeyF') {
+      if (G.ship.docked) undock(G);
+      else {
+        const station = canDock(G);
+        if (station) dock(G, station);
+        else addLog(G, 'No dock in reach — slow down inside a station ring.', 'dim');
       }
     }
+    if (G.ship.docked && /^Digit[1-8]$/.test(code)) {
+      const action = (G.tradeList || [])[Number(code.slice(5)) - 1];
+      if (action && action.enabled) action.run();
+    }
   }
-  input.scanQueued = false;
 
-  // --- fly ---
-  const before = { x: state.ship.x, y: state.ship.y };
-  const burned = stepShip(state.ship, flags, dt, state.fuel);
-  state.fuel = Math.max(0, state.fuel - burned);
-  state.stats.distance += dist(before.x, before.y, state.ship.x, state.ship.y);
-  setThrust(state.audio, state.ship.thrusting ? 1 : 0);
+  const click = G.input.clicked;
+  if (click) {
+    G.input.clicked = null;
+    audio.unlock();
+    if (G.state === 'title' || G.state === 'win' || G.state === 'lose') { startRun(); return; }
+    if (G.state !== 'play' || G.paused) return;
+    if (G.ship.docked) {
+      for (const rect of G.tradeRects || []) {
+        if (click.x >= rect.x && click.x <= rect.x + rect.w &&
+            click.y >= rect.y && click.y <= rect.y + rect.h) {
+          if (rect.action.enabled) rect.action.run();
+          return;
+        }
+      }
+    } else if (G.scanButton &&
+        click.x >= G.scanButton.x && click.x <= G.scanButton.x + G.scanButton.w &&
+        click.y >= G.scanButton.y && click.y <= G.scanButton.y + G.scanButton.h) {
+      fireScan(G);
+    }
+  }
+}
 
-  // Thrust exhaust particles.
-  if (state.ship.thrusting) {
-    const bx = state.ship.x - Math.cos(state.ship.angle) * 14;
-    const by = state.ship.y - Math.sin(state.ship.angle) * 14;
-    state.particles.push({
-      x: bx, y: by,
-      vx: -Math.cos(state.ship.angle) * 60 + (Math.random() - 0.5) * 30,
-      vy: -Math.sin(state.ship.angle) * 60 + (Math.random() - 0.5) * 30,
-      life: 0.4, maxLife: 0.4, color: '#ffb35c', size: 2.5,
+function mineStep(dt) {
+  const ship = G.ship;
+  if (ship.docked || shipSpeed(ship) > 46 || ship.ore >= ship.cargoCap) {
+    G.mineAcc = 0;
+    return;
+  }
+  for (const field of G.world.oreFields) {
+    if (dist(ship.x, ship.y, field.x, field.y) < field.r) {
+      G.mineAcc += dt;
+      if (G.mineAcc >= 0.4) {
+        G.mineAcc = 0;
+        const got = Math.min(field.richness, ship.cargoCap - ship.ore);
+        ship.ore += got;
+        ship.minedTotal += got;
+        audio.play('mine');
+        spawnBurst(G, ship.x, ship.y, 46, 5);
+        if (ship.ore >= ship.cargoCap) {
+          addLog(G, 'Hold full of ore. A station will pay for this.', 'gold');
+        }
+      }
+      return;
+    }
+  }
+  G.mineAcc = 0;
+}
+
+function step(dt) {
+  G.time += dt;
+  advancePlanets(G.world, dt);
+  updateLogAndBanner(G, dt);
+  for (const p of G.particles) {
+    p.life += dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vx *= 0.96;
+    p.vy *= 0.96;
+  }
+  G.particles = G.particles.filter((p) => p.life < p.maxLife);
+  if (G.frozen) return;
+
+  handlePressed();
+  if (G.state !== 'play' || G.paused) {
+    drainEvents(G, audio, spawnBurst);
+    return;
+  }
+
+  G.clock -= dt;
+  updateStorm(G, dt);
+
+  let ctl;
+  if (G.auto) {
+    const intent = autopilotControl(G, dt);
+    ctl = intent.ctl;
+    if (intent.wantScan) fireScan(G);
+    if (intent.wantDock) {
+      const station = canDock(G);
+      if (station) dock(G, station);
+    }
+    if (intent.tradeId && G.ship.docked) {
+      const action = tradeActions(G).find((a) => a.id === intent.tradeId);
+      if (action && action.enabled) action.run();
+    }
+  } else {
+    ctl = humanControl(G);
+  }
+
+  flyShip(G.ship, ctl, dt, G.storm);
+  if (G.ship.thrusting && Math.random() < 0.75) {
+    const back = G.ship.angle + Math.PI;
+    G.particles.push({
+      x: G.ship.x + Math.cos(back) * 16, y: G.ship.y + Math.sin(back) * 16,
+      vx: Math.cos(back) * 90 + (Math.random() - 0.5) * 30,
+      vy: Math.sin(back) * 90 + (Math.random() - 0.5) * 30,
+      life: 0, maxLife: 0.4 + Math.random() * 0.3, r: 2.2, hue: 205,
     });
   }
 
-  // --- dock at Helios Gate to refuel ---
-  const dockD = dist(state.ship.x, state.ship.y, state.world.station.x, state.world.station.y);
-  if (dockD <= STATION.dockRange && shipSpeed(state.ship) < STATION.dockSpeed) {
-    state.fuel = Math.min(100, state.fuel + 25 * dt);
-  }
+  updatePulses(G, dt);
+  checkDiscoveries(G);
+  updateBelts(G, dt);
+  mineStep(dt);
 
-  // --- mining: slow and parked on a vein ---
-  state.mining = false;
-  for (const vein of state.world.veins) {
-    if (vein.ore <= 0) continue;
-    if (dist(state.ship.x, state.ship.y, vein.x, vein.y) <= MINE_RANGE && shipSpeed(state.ship) < MINE_MAX_SPEED) {
-      const mined = Math.min(vein.ore, MINE_SPEED * dt);
-      vein.ore -= mined;
-      state.ore += mined;
-      state.score += mined * 10;
-      state.stats.mined += mined;
-      state.mining = true;
-      state.miningRate = MINE_SPEED;
-      state.miningVeinOre = Math.ceil(vein.ore);
-      if (Math.random() < dt * 6) {
-        state.particles.push({
-          x: state.ship.x + (Math.random() - 0.5) * 30,
-          y: state.ship.y + (Math.random() - 0.5) * 30,
-          vx: (Math.random() - 0.5) * 40, vy: (Math.random() - 0.5) * 40,
-          life: 0.5, maxLife: 0.5, color: '#ffd27a', size: 2,
-        });
-      }
-      break;
-    }
+  if (G.ship.fuel < 18 && !G.lowFuelWarned && !G.ship.docked) {
+    G.lowFuelWarned = true;
+    addLog(G, 'Fuel low. Dock, or find the tanker wreck west of Cinder Fall.', 'red');
+    audio.play('alarm');
   }
+  if (G.ship.fuel >= 30) G.lowFuelWarned = false;
 
-  // --- scan ---
-  if (wantScan) fireScan(state);
-  stepPulse(state, dt);
-  state.banner = stepBanner(state.banner, dt);
+  G.tradeList = G.ship.docked ? tradeActions(G) : [];
+  drainEvents(G, audio, spawnBurst);
 
-  // --- particles ---
-  for (const p of state.particles) {
-    p.x += p.vx * dt;
-    p.y += p.vy * dt;
-    p.life -= dt;
-  }
-  state.particles = state.particles.filter((p) => p.life > 0);
+  // Camera glides after the Kestrel, clamped to the Reach with a margin.
+  const tx = clamp(G.ship.x, VIEW.w / 2 - 260, WORLD.w - VIEW.w / 2 + 260);
+  const ty = clamp(G.ship.y, VIEW.h / 2 - 200, WORLD.h - VIEW.h / 2 + 200);
+  G.camera.x += (tx - G.camera.x) * Math.min(1, dt * 3.4);
+  G.camera.y += (ty - G.camera.y) * Math.min(1, dt * 3.4);
 
-  // --- low fuel alarm ---
-  if (state.fuel < 20 && state.fuel > 0) {
-    state.alarmT -= dt;
-    if (state.alarmT <= 0) {
-      sfxAlarm(state.audio);
-      state.alarmT = 2;
-    }
-  }
-
-  // --- win / lose ---
-  if (state.systemsCharted >= 6) {
-    winGame(state);
-    return;
-  }
-  if (state.timeLeft <= 0) {
-    loseGame(state, 'The mission clock hit zero with systems still uncharted.');
-    return;
-  }
-  if (state.fuel <= 0 && shipSpeed(state.ship) < 8) {
-    loseGame(state, 'Out of fuel, adrift between the stars. The Kestrel never came home.');
+  if (chartedSystems(G.world) >= 8) {
+    endRun(true, 'All eight systems charted. The Reach has a map, and your name is on it.');
+  } else if (G.ship.hull <= 0) {
+    endRun(false, 'The Kestrel broke up among the rocks. The Reach keeps its secrets.');
+  } else if (G.ship.adriftFor > 3) {
+    endRun(false, 'Tanks dry and adrift. A tow will come, eventually, with questions.');
+  } else if (G.clock <= 0) {
+    endRun(false, 'The mission window closed with systems still dark.');
   }
 }
 
-/** Advance the game one tick, whatever the screen. */
-function update(state, dt, auto) {
-  if (state.screen === 'title') {
-    state.time += dt;
-    return;
-  }
-  if (state.screen === 'win' || state.screen === 'lose') {
-    state.time += dt;
-    state.banner = stepBanner(state.banner, dt);
-    return;
-  }
-  if (state.paused) return;
-  updatePlay(state, dt, auto);
-}
+// ---- Screenshot staging ----------------------------------------------------
+// Deterministic stills of the real game: same world, same ship, mid-story.
 
-/** Run the simulation forward fast (no rendering) — used by ?shot= staging. */
-function fastForward(state, maxSeconds, until) {
-  const step = 1 / 60;
-  let elapsed = 0;
-  while (elapsed < maxSeconds) {
-    update(state, step, true);
-    elapsed += step;
-    if (until && until(state)) break;
-    if (state.screen !== 'play') break;
-  }
-  return elapsed;
-}
+function stageShot(n) {
+  newGame();
+  G.state = 'play';
+  G.frozen = true;
+  const ship = G.ship;
+  const chart = (name) => {
+    const sys = G.world.systems.find((s) => s.name === name);
+    sys.charted = true;
+    sys.planets.forEach((p) => { p.charted = true; });
+    return sys;
+  };
+  const reveal = (name, found = false) => {
+    const site = G.world.sites.find((s) => s.name === name);
+    site.revealed = true;
+    site.found = found;
+    return site;
+  };
 
-// ---------------------------------------------------------------------------
-// Boot
-// ---------------------------------------------------------------------------
-
-const state = createGame();
-
-bindKeyboard(state.input);
-bindMouse(
-  state.input,
-  canvas,
-  (sx, sy) => screenToWorld(state.cam, sx, sy),
-  (sx, sy) => {
-    // The SCAN button is a mouse control too.
-    if (state.screen === 'play' && state.scanButton) {
-      const b = state.scanButton;
-      if (dist(sx, sy, b.x, b.y) <= b.r + 6) return true;
+  if (n === 1) {
+    chart('MERIDIAN'); chart('TALLOW'); chart('VESK');
+    const orpheus = chart('ORPHEUS');
+    ship.x = orpheus.x + 330; ship.y = orpheus.y + 150;
+    ship.angle = -2.25; ship.vx = -120; ship.vy = -70; ship.thrusting = true;
+    ship.fuel = 74; ship.hull = 93; ship.ore = 12; ship.credits = 186;
+    G.clock = 312; G.chartScore = 4 * 200 + 9 * 30; G.discoveryScore = 430;
+    reveal('FUEL TANKER WRECK');
+    reveal('SS WAYFARER', true);
+    reveal('CRASHED LANDER', true);
+    reveal('DISTRESS BEACON', true);
+    reveal('THE QUIET CHOIR', true);
+    reveal('ICE COMET VESPER', true);
+    G.pulses.push({ x: ship.x, y: ship.y, r: 300, maxR: 430, answered: new Set() });
+    spawnBurst(G, orpheus.x, orpheus.y, orpheus.hue, 40);
+    addLog(G, 'Derelict SS Wayfarer — salvage sold, log recovered.', 'gold');
+    addLog(G, 'Sold ore at Helios Gate for 196 credits.', 'green');
+    addLog(G, 'Fitted DEEP SCANNER — scan radius +45%.', 'green');
+    addLog(G, 'Signal resolved: FUEL TANKER WRECK — marked on chart', 'cyan');
+    addLog(G, 'Planet Mireille charted (ORPHEUS)', 'dim');
+    addLog(G, 'System charted: ORPHEUS (4/8)', 'gold');
+    showBanner(G, 'SYSTEM CHARTED — ORPHEUS', '4 of 8 systems on the chart');
+    G.banner.age = 0.7;
+    G.camera.x = ship.x - 90; G.camera.y = ship.y - 40;
+  } else if (n === 2) {
+    chart('MERIDIAN'); chart('TALLOW'); chart('VESK'); chart('ORPHEUS'); chart('NYX DEEP');
+    const anvil = G.world.stations[2];
+    ship.upgrades.tank = 1;
+    ship.fuelCap = 160; ship.fuel = 58; ship.hull = 71;
+    ship.ore = 20; ship.credits = 342;
+    G.clock = 268; G.chartScore = 5 * 200 + 12 * 30; G.discoveryScore = 760;
+    dock(G, anvil);
+    drainEvents(G, audio, spawnBurst);
+    G.tradeMsg = 'Ore pays 20cr here — best in the Reach.';
+    G.tradeList = tradeActions(G);
+    for (const name of ['SS WAYFARER', 'CRASHED LANDER', 'DISTRESS BEACON', 'THE QUIET CHOIR',
+      'ICE COMET VESPER', 'FUEL TANKER WRECK', 'FREIGHTER HUSK', 'ABANDONED MINING RIG']) {
+      reveal(name, true);
     }
-    return false;
-  },
-);
-canvas.addEventListener('click', () => {
-  if (state.screen === 'title') state.input.startQueued = true;
-});
+    G.log = [];
+    addLog(G, 'Rescue complete — survivors delivered, +220 credits.', 'gold');
+    addLog(G, 'Fitted LONG TANK — fuel capacity 160.', 'green');
+    addLog(G, 'Asteroid strike — hull 71%.', 'red');
+    addLog(G, 'System charted: NYX DEEP (5/8)', 'gold');
+    addLog(G, 'Hold full of ore. A station will pay for this.', 'gold');
+    addLog(G, 'Docked at ANVIL DOCK. Market open.', 'cyan');
+    G.camera.x = anvil.x; G.camera.y = anvil.y;
+  } else if (n === 3) {
+    chart('MERIDIAN'); chart('TALLOW'); chart('VESK'); chart('ORPHEUS'); chart('NYX DEEP'); chart('CINDER FALL');
+    const post = reveal('THE LISTENING POST', true);
+    reveal('MONOLITH');
+    for (const name of ['SS WAYFARER', 'CRASHED LANDER', 'DISTRESS BEACON', 'THE QUIET CHOIR',
+      'ICE COMET VESPER', 'FUEL TANKER WRECK', 'FREIGHTER HUSK', 'ABANDONED MINING RIG',
+      'CRYSTAL SPIRE', 'SHRINE OF THE PALE SAINT']) {
+      reveal(name, true);
+    }
+    ship.x = post.x - 60; ship.y = post.y + 90;
+    ship.angle = -1.1; ship.vx = 40; ship.vy = -85; ship.thrusting = true;
+    ship.fuel = 52; ship.hull = 84; ship.ore = 9; ship.credits = 410;
+    ship.upgrades.scanner = 1;
+    G.clock = 197; G.chartScore = 6 * 200 + 14 * 30; G.discoveryScore = 1180;
+    G.storm.phase = 'active'; G.storm.active = true;
+    G.storm.dx = 40; G.storm.dy = 42;
+    G.pulses.push({ x: ship.x, y: ship.y, r: 380, maxR: 624, answered: new Set() });
+    spawnBurst(G, post.x, post.y, 46, 54);
+    G.log = [];
+    addLog(G, 'System charted: CINDER FALL (6/8)', 'gold');
+    addLog(G, 'Fitted DEEP SCANNER II — scan radius 904u.', 'green');
+    addLog(G, 'Storm on us — compensating.', 'red');
+    addLog(G, 'Signal resolved: MONOLITH — marked on chart', 'cyan');
+    addLog(G, 'A listening post, still tuned to a frequency of pure silence.', 'gold');
+    showBanner(G, 'DISCOVERY — THE LISTENING POST', '+200 survey credit');
+    G.banner.age = 0.7;
+    G.camera.x = ship.x + 60; G.camera.y = ship.y - 60;
+  } else {
+    for (const sys of G.world.systems) {
+      sys.charted = true;
+      sys.planets.forEach((p) => { p.charted = true; });
+    }
+    for (const site of G.world.sites.slice(0, 16)) { site.revealed = true; site.found = true; }
+    ship.x = 4940; ship.y = 1150; ship.angle = -0.6;
+    ship.fuel = 63; ship.fuelCap = 160; ship.hull = 88; ship.ore = 14; ship.credits = 512;
+    G.clock = 141; G.chartScore = 8 * 200 + 19 * 30; G.discoveryScore = 2340;
+    G.camera.x = ship.x - 200; G.camera.y = ship.y;
+    G.log = [];
+    addLog(G, 'Discovery: THE WIDOW HERSELF (+320)', 'gold');
+    addLog(G, 'System charted: THE HOLLOW STAR (7/8)', 'gold');
+    addLog(G, 'Storm on us — compensating.', 'red');
+    addLog(G, 'Discovery: MONOLITH (+220)', 'gold');
+    addLog(G, 'System charted: THE WIDOW\u2019S VEIL (8/8)', 'gold');
+    addLog(G, 'Survey complete. Transmitting the chart home.', 'cyan');
+    endRun(true, 'All eight systems charted. The Reach has a map, and your name is on it.');
+  }
+  drainEvents(G, audio, spawnBurst);
+  if (n !== 4) G.banner && (G.banner.age = Math.max(G.banner.age, 0.7));
+}
+
+// ---- Boot and loop ----------------------------------------------------------
+
+newGame();
+if (SHOT) stageShot(Number(SHOT));
+else if (AUTO) { G.state = 'play'; showBanner(G, 'AUTOPILOT SURVEY', 'the Kestrel flies herself'); }
 
 let last = performance.now();
+let accumulator = 0;
+let shotAnnounced = false;
+
 function frame(now) {
-  const dt = Math.min(0.05, (now - last) / 1000);
-  last = now;
-
-  // Screen transitions from queued input.
-  if (state.input.startQueued) {
-    state.input.startQueued = false;
-    if (state.screen === 'title' || state.screen === 'win' || state.screen === 'lose') {
-      startGame(state);
-    }
-  }
-  if (state.input.pauseQueued) {
-    state.input.pauseQueued = false;
-    if (state.screen === 'play') state.paused = !state.paused;
-  }
-  if (state.input.muteQueued) {
-    state.input.muteQueued = false;
-    ensureAudio(state.audio);
-    toggleMute(state.audio);
-  }
-
-  update(state, dt, AUTO);
-  render(ctx, state);
-  if (!window.__shotReady) window.__shotReady = true;
   requestAnimationFrame(frame);
-}
-
-// --- deterministic ?shot= staging: build a scene, then render it ---
-function stageShot() {
-  if (!SHOT) return;
-  if (SHOT === '1') {
-    // Title screen over the Reach, ship parked at Helios Gate.
-    state.time = 6;
-    return;
+  let elapsed = (now - last) / 1000;
+  last = now;
+  if (elapsed > 0.25) elapsed = 0.25;
+  accumulator += elapsed * SPEED;
+  let guard = 0;
+  while (accumulator >= STEP && guard < 900) {
+    step(STEP);
+    accumulator -= STEP;
+    guard += 1;
   }
-  startGame(state);
-  if (SHOT === '2') {
-    // Mid-flight: 26 seconds of autopilot, then a scan pulse mid-bloom.
-    fastForward(state, 26);
-    state.pulse = { r: 240, max: 460, t: 0.45, dur: 1.1 };
-    state.scanCooldown = 1.2;
-    return;
-  }
-  if (SHOT === '3') {
-    // The discovery moment: fly until something is found, then hold the banner.
-    fastForward(state, 90, (s) => s.discoveries.length > 0);
-    const found = state.discoveries[state.discoveries.length - 1];
-    if (found) {
-      state.banner = showBanner(`DISCOVERED: ${found}`, 'A find that changes the route. Logged.', '#8affd1');
-      state.banner.t = 0.4;
-      state.pulse = { r: 300, max: 460, t: 0.6, dur: 1.1 };
-    }
-    return;
-  }
-  if (SHOT === '4') {
-    // The win screen: fly the whole survey, or chart what is left.
-    fastForward(state, 400, (s) => s.screen === 'win');
-    if (state.screen !== 'win') {
-      for (const sys of state.world.systems) {
-        if (!sys.charted) {
-          sys.charted = true;
-          state.systemsCharted += 1;
-        }
-      }
-      state.score += 400;
-      winGame(state);
-    }
+  drawGame(ctx, G);
+  window.__survey = {
+    state: G.state,
+    systems: chartedSystems(G.world),
+    discoveries: foundSites(G.world),
+    score: liveScore(G),
+    credits: G.ship.credits,
+    ore: G.ship.ore,
+    mined: G.ship.minedTotal,
+    sold: G.ship.soldTotal,
+    upgrades: G.ship.boughtUpgrades,
+    clock: Math.round(G.clock),
+    fuel: Math.round(G.ship.fuel),
+    hull: Math.round(G.ship.hull),
+    goal: G.auto ? G.auto.goalName : '',
+  };
+  if (SHOT && !shotAnnounced) {
+    shotAnnounced = true;
+    requestAnimationFrame(() => { window.__shotReady = true; });
   }
 }
-
-stageShot();
 requestAnimationFrame(frame);
-
-// Exposed for the headless playtest and the screenshot scripts.
-window.__game = state;
-window.__shotReady = !!SHOT;

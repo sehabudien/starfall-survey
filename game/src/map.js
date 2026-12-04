@@ -1,134 +1,105 @@
-// map.js — builds the Vireo Reach from one seed.
-// Starfield, nebulae, asteroid fields and the six systems are all placed by a
-// seeded generator, so the map is identical on every run of the same seed —
-// the autopilot, the ?shot= renders and the player's map all agree.
+// Builds the Reach from the chart in config.js: eight systems with orbiting
+// planets, three trading stations, twenty hidden sites, ore fields, asteroid
+// belts and the painted deep — nebulae and three layers of stars.
 
-import { mulberry32, range, rangeInt, pick } from './random.js';
-import { WORLD_W, WORLD_H, SYSTEMS, VEINS, STATION } from './config.js';
+import { WORLD, SYSTEMS, PLANET_NAMES, STATIONS, SITES, ORE_FIELDS, BELTS } from './config.js';
+import { makeRng, range } from './random.js';
 
-const NEBULA_COLORS = ['#1d2b53', '#3b1d53', '#0f3a3a', '#4a1f2b', '#1f2f4a', '#2b3a1d'];
+export function buildWorld() {
+  const rng = makeRng(WORLD.seed);
+  let planetNameAt = 0;
 
-/** Build the whole world for a seed string. Pure data — no drawing here. */
-export function buildWorld(seedText) {
-  const rng = mulberry32(hashSeed(seedText));
-
-  // Background stars, scattered across the whole map.
-  const stars = [];
-  for (let i = 0; i < 650; i++) {
-    stars.push({
-      x: rng() * WORLD_W,
-      y: rng() * WORLD_H,
-      r: range(rng, 0.5, 1.9),
-      tw: range(rng, 0, Math.PI * 2),
-      warm: rng() < 0.25,
-    });
-  }
-
-  // Soft nebula clouds, far behind everything else.
-  const nebulae = [];
-  for (let i = 0; i < 16; i++) {
-    nebulae.push({
-      x: rng() * WORLD_W,
-      y: rng() * WORLD_H,
-      r: range(rng, 260, 620),
-      color: pick(rng, NEBULA_COLORS),
-      alpha: range(rng, 0.10, 0.22),
-    });
-  }
-
-  // The six systems, copied from config with live planet state.
-  const systems = SYSTEMS.map((sys) => ({
-    id: sys.id,
-    name: sys.name,
-    x: sys.x,
-    y: sys.y,
-    starColor: sys.starColor,
-    starSize: sys.starSize,
-    charted: false,
-    planets: sys.planets.map((p) => ({
-      name: p.name,
-      orbit: p.orbit,
-      size: p.size,
-      color: p.color,
-      angle: p.angle,
-      speed: p.speed,
-      bands: p.bands,
-      charted: false,
-      pinged: false,
-    })),
-    sites: sys.sites.map((s) => ({
-      kind: s.kind,
-      name: s.name,
-      x: sys.x + s.dx,
-      y: sys.y + s.dy,
-      flavor: s.flavor,
-      found: false,
-      pinged: false,
-    })),
-  }));
-
-  // Ore veins: an asteroid field is a cluster of rocks around a centre.
-  const veins = VEINS.map((v) => {
-    const rocks = [];
-    const count = rangeInt(rng, 22, 30);
-    for (let i = 0; i < count; i++) {
-      const a = rng() * Math.PI * 2;
-      const d = Math.sqrt(rng()) * v.r;
-      rocks.push({
-        x: v.x + Math.cos(a) * d,
-        y: v.y + Math.sin(a) * d,
-        r: range(rng, 3, 11),
-        rot: rng() * Math.PI * 2,
+  const systems = SYSTEMS.map((s) => {
+    const planets = [];
+    for (let i = 0; i < s.planets; i++) {
+      const orbit = 120 + i * 95 + range(rng, -18, 18);
+      planets.push({
+        name: PLANET_NAMES[planetNameAt++ % PLANET_NAMES.length],
+        orbit,
+        angle: range(rng, 0, Math.PI * 2),
+        speed: range(rng, 0.008, 0.02) * (rng() < 0.5 ? 1 : -1),
+        r: range(rng, 13, 24),
+        hue: Math.floor(range(rng, 0, 360)),
+        ringed: rng() < 0.3,
+        charted: false,
+        x: s.x, y: s.y,
       });
     }
-    return { x: v.x, y: v.y, r: v.r, ore: v.ore, maxOre: v.ore, rocks };
+    return { ...s, planets, charted: false };
   });
 
-  return {
-    seed: seedText,
-    stars,
-    nebulae,
-    systems,
-    veins,
-    station: { x: STATION.x, y: STATION.y },
-  };
-}
+  const stations = STATIONS.map((s) => ({ ...s, r: 34, dockR: 120, spin: range(rng, 0, Math.PI * 2) }));
 
-function hashSeed(text) {
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i++) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 16777619);
+  const sites = SITES.map((s) => ({
+    ...s, revealed: false, found: false, pulse: range(rng, 0, Math.PI * 2),
+  }));
+
+  const oreFields = ORE_FIELDS.map((f) => {
+    const chunks = [];
+    for (let i = 0; i < 26; i++) {
+      const a = range(rng, 0, Math.PI * 2);
+      const d = Math.sqrt(rng()) * f.r * 0.92;
+      chunks.push({ x: f.x + Math.cos(a) * d, y: f.y + Math.sin(a) * d, r: range(rng, 2, 5.5), tw: range(rng, 0, 9) });
+    }
+    return { ...f, chunks };
+  });
+
+  const belts = BELTS.map((b) => {
+    const rocks = [];
+    for (let i = 0; i < b.count; i++) {
+      const a = range(rng, 0, Math.PI * 2);
+      const d = Math.sqrt(rng()) * b.r;
+      rocks.push({
+        x: b.x + Math.cos(a) * d, y: b.y + Math.sin(a) * d,
+        vx: range(rng, -9, 9), vy: range(rng, -9, 9),
+        r: range(rng, 9, 24), spin: range(rng, -0.7, 0.7),
+        angle: range(rng, 0, Math.PI * 2),
+        seed: Math.floor(range(rng, 0, 1e9)),
+      });
+    }
+    return { ...b, rocks };
+  });
+
+  // The painted deep: soft nebula washes and parallax star layers.
+  const nebulae = [];
+  for (let i = 0; i < 14; i++) {
+    nebulae.push({
+      x: range(rng, 0, WORLD.w), y: range(rng, 0, WORLD.h),
+      r: range(rng, 380, 900), hue: [222, 258, 196, 318, 24][i % 5],
+      alpha: range(rng, 0.05, 0.11),
+    });
   }
-  return h >>> 0;
+  const starLayers = [0.25, 0.5, 0.8].map((parallax, layer) => {
+    const stars = [];
+    const count = 260 - layer * 60;
+    for (let i = 0; i < count; i++) {
+      stars.push({
+        x: range(rng, 0, WORLD.w), y: range(rng, 0, WORLD.h),
+        r: range(rng, 0.6, 1.1 + layer * 0.8),
+        tw: range(rng, 0, 9), warm: rng() < 0.22,
+      });
+    }
+    return { parallax, stars };
+  });
+
+  return { systems, stations, sites, oreFields, belts, nebulae, starLayers };
 }
 
-/** Current world position of a planet (orbits advance with mission time). */
-export function planetPosition(planet, system, time) {
-  const a = planet.angle + time * planet.speed;
-  return {
-    x: system.x + Math.cos(a) * planet.orbit,
-    y: system.y + Math.sin(a) * planet.orbit,
-  };
-}
-
-/** Every planet in the world, with its live position — for scans and rendering. */
-export function allPlanets(world, time) {
-  const out = [];
+// Planets creep around their stars; called once per simulation step.
+export function advancePlanets(world, dt) {
   for (const sys of world.systems) {
     for (const p of sys.planets) {
-      const pos = planetPosition(p, sys, time);
-      out.push({ planet: p, system: sys, x: pos.x, y: pos.y });
+      p.angle += p.speed * dt;
+      p.x = sys.x + Math.cos(p.angle) * p.orbit;
+      p.y = sys.y + Math.sin(p.angle) * p.orbit;
     }
   }
-  return out;
 }
 
-/** Every undiscovered site in the world. */
-export function allSites(world) {
-  const out = [];
-  for (const sys of world.systems) {
-    for (const s of sys.sites) out.push({ site: s, system: sys });
-  }
-  return out;
+export function chartedSystems(world) {
+  return world.systems.filter((s) => s.charted).length;
+}
+
+export function foundSites(world) {
+  return world.sites.filter((s) => s.found).length;
 }

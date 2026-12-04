@@ -1,173 +1,183 @@
-// input.js — keyboard, mouse, and the autopilot.
-// The player flies with arrows/WASD, scans with E or Space, brakes with S,
-// pauses with P and mutes with M. The mouse sets a nav target (click empty
-// space) or scans (click the SCAN button). The autopilot is the same input
-// interface driven by code — it is what the ?shot= renders and the headless
-// playtest use, and it steers like a careful pilot: nearest uncharted system
-// first, home when the tank runs low.
+// Hands on the controls: keyboard thrust/turn/brake, mouse hold-to-fly toward
+// the cursor, and an autopilot that flies the whole survey by itself — charting,
+// detouring to discoveries, mining, docking to sell and refuel, buying
+// upgrades — so the game can be verified end to end and watched like a film.
 
-import { CHART_RANGE, MINE_RANGE, MINE_MAX_SPEED } from './config.js';
-import { turnToward, angleTo, shipSpeed } from './ship.js';
-import { dist, clamp, wrapAngle } from './random.js';
+import { dist, angleDelta, clamp } from './random.js';
+import { nearestUnchartedSystem } from './planets.js';
+import { nearestRevealedSite } from './scan.js';
+import { nearestStation, canDock } from './trade.js';
+import { scanRadius, shipSpeed } from './ship.js';
 
-/** A fresh input state. */
-export function createInput() {
-  return {
-    left: false,
-    right: false,
-    thrust: false,
-    brake: false,
-    scanQueued: false,
-    pauseQueued: false,
-    muteQueued: false,
-    startQueued: false,
-    navTarget: null, // {x, y} set by clicking empty space
-    mouse: { x: 0, y: 0 },
-  };
-}
-
-const KEYMAP = {
-  ArrowLeft: 'left',
-  KeyA: 'left',
-  ArrowRight: 'right',
-  KeyD: 'right',
-  ArrowUp: 'thrust',
-  KeyW: 'thrust',
-  ArrowDown: 'brake',
-  KeyS: 'brake',
-};
-
-/** Wire keyboard listeners onto the window. Returns a cleanup function. */
-export function bindKeyboard(input, onAction) {
-  function down(e) {
-    const field = KEYMAP[e.code];
-    if (field) {
-      input[field] = true;
-      e.preventDefault();
-      return;
-    }
-    if (e.code === 'KeyE' || e.code === 'Space') {
-      input.scanQueued = true;
-      e.preventDefault();
-    } else if (e.code === 'KeyP' || e.code === 'Escape') {
-      input.pauseQueued = true;
-    } else if (e.code === 'KeyM') {
-      input.muteQueued = true;
-    } else if (e.code === 'Enter') {
-      input.startQueued = true;
-    }
-  }
-  function up(e) {
-    const field = KEYMAP[e.code];
-    if (field) input[field] = false;
-  }
-  window.addEventListener('keydown', down);
-  window.addEventListener('keyup', up);
-  return () => {
-    window.removeEventListener('keydown', down);
-    window.removeEventListener('keyup', up);
-  };
-}
-
-/** Wire mouse listeners onto the canvas. Click = nav target; the SCAN button scans. */
-export function bindMouse(input, canvas, toWorld, onScanButton) {
-  function click(e) {
+export function attachInput(canvas, G) {
+  const input = { keys: new Set(), mouseX: 640, mouseY: 360, mouseDown: false, clicked: null };
+  G.input = input;
+  window.addEventListener('keydown', (e) => {
+    if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) e.preventDefault();
+    input.keys.add(e.code);
+    G.pressed.push(e.code);
+  });
+  window.addEventListener('keyup', (e) => input.keys.delete(e.code));
+  const toCanvas = (e) => {
     const rect = canvas.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * canvas.width;
-    const y = ((e.clientY - rect.top) / rect.height) * canvas.height;
-    input.mouse.x = x;
-    input.mouse.y = y;
-    if (onScanButton && onScanButton(x, y)) {
-      input.scanQueued = true;
-      return;
+    input.mouseX = ((e.clientX - rect.left) / rect.width) * canvas.width;
+    input.mouseY = ((e.clientY - rect.top) / rect.height) * canvas.height;
+  };
+  canvas.addEventListener('mousemove', toCanvas);
+  canvas.addEventListener('mousedown', (e) => {
+    toCanvas(e);
+    input.mouseDown = true;
+    input.clicked = { x: input.mouseX, y: input.mouseY };
+  });
+  window.addEventListener('mouseup', () => { input.mouseDown = false; });
+  return input;
+}
+
+// Keyboard + mouse folded into one control state for ship.js.
+export function humanControl(G) {
+  const keys = G.input.keys;
+  const ctl = { turn: 0, thrust: false, brake: false, aimAngle: null };
+  if (keys.has('KeyA') || keys.has('ArrowLeft')) ctl.turn -= 1;
+  if (keys.has('KeyD') || keys.has('ArrowRight')) ctl.turn += 1;
+  if (keys.has('KeyW') || keys.has('ArrowUp')) ctl.thrust = true;
+  if (keys.has('KeyS') || keys.has('ArrowDown')) ctl.brake = true;
+  if (G.input.mouseDown && !G.ship.docked) {
+    const wx = G.camera.x + (G.input.mouseX - 640);
+    const wy = G.camera.y + (G.input.mouseY - 360);
+    ctl.aimAngle = Math.atan2(wy - G.ship.y, wx - G.ship.x);
+    ctl.thrust = true;
+    ctl.turn = 0;
+  }
+  return ctl;
+}
+
+// ---- Autopilot -------------------------------------------------------------
+// Returns {ctl, wantScan, wantDock, tradeId} each step; main.js executes the
+// intents. The bot is a competent surveyor, not a perfect one: it brakes late,
+// detours for signals, and always keeps a station within reach of its tanks.
+
+export function newAutopilot() {
+  return { tradeTimer: 0, scanTimer: 0, minedThisRun: false, dockTrips: 0, goalName: '' };
+}
+
+export function autopilotControl(G, dt) {
+  const ship = G.ship;
+  const auto = G.auto;
+  const intent = { ctl: { turn: 0, thrust: false, brake: false, aimAngle: null }, wantScan: false, wantDock: false, tradeId: null };
+  auto.scanTimer -= dt;
+
+  if (ship.docked) {
+    auto.tradeTimer -= dt;
+    if (auto.tradeTimer > 0) return intent;
+    auto.tradeTimer = 0.4;
+    intent.tradeId = nextTradeStep(G);
+    return intent;
+  }
+
+  const goal = chooseGoal(G);
+  auto.goalName = goal.label;
+  intent.ctl = steerToward(G, goal.x, goal.y, goal.stopAt);
+
+  // Scan whenever it would answer something, and periodically while travelling.
+  const radius = scanRadius(ship);
+  const starNear = G.world.systems.some((s) => !s.charted && dist(ship.x, ship.y, s.x, s.y) < radius * 0.96);
+  const siteNear = G.world.sites.some((s) => !s.revealed && !s.found && dist(ship.x, ship.y, s.x, s.y) < radius * 0.92);
+  if (G.scanCooldown <= 0 && (starNear || siteNear || auto.scanTimer <= 0)) {
+    intent.wantScan = true;
+    auto.scanTimer = 2.6;
+  }
+
+  if (goal.dock && canDock(G)) intent.wantDock = true;
+  return intent;
+}
+
+function chooseGoal(G) {
+  const ship = G.ship;
+  const { station, distance: stationDist } = nearestStation(G);
+
+  if (ship.survivorsAboard) {
+    return { x: station.x, y: station.y, stopAt: 40, dock: true, label: 'deliver survivors' };
+  }
+
+  // First run of the day: fill the hold once, so the market matters.
+  if (!G.auto.minedThisRun && ship.ore < ship.cargoCap) {
+    const field = nearestOreField(G);
+    if (field && dist(ship.x, ship.y, field.x, field.y) < 1500) {
+      if (ship.ore >= ship.cargoCap) G.auto.minedThisRun = true;
+      return { x: field.x, y: field.y, stopAt: 30, dock: false, label: 'mine ore' };
     }
-    const world = toWorld(x, y);
-    if (world) input.navTarget = world;
   }
-  canvas.addEventListener('click', click);
-  return () => canvas.removeEventListener('click', click);
+  if (ship.ore >= ship.cargoCap) G.auto.minedThisRun = true;
+
+  const sys = nearestUnchartedSystem(G.world, ship);
+  const sysDist = sys ? dist(ship.x, ship.y, sys.x, sys.y) : Infinity;
+
+  // Low tanks or a full hold with a dock nearby: go trade.
+  const wantTrade = ship.fuel < 40 || (ship.ore >= ship.cargoCap && stationDist < 900);
+  if (wantTrade && stationDist < sysDist + 700) {
+    return { x: station.x, y: station.y, stopAt: 40, dock: true, label: 'dock at ' + station.name };
+  }
+
+  // A resolved signal nearby is worth the detour.
+  const site = nearestRevealedSite(G);
+  if (site && dist(ship.x, ship.y, site.x, site.y) < 1050 && ship.fuel > 30) {
+    return { x: site.x, y: site.y, stopAt: 26, dock: false, label: 'investigate ' + site.name };
+  }
+
+  if (sys) {
+    return { x: sys.x, y: sys.y, stopAt: scanRadius(ship) * 0.5, dock: false, label: 'chart ' + sys.name };
+  }
+  return { x: station.x, y: station.y, stopAt: 40, dock: true, label: 'survey complete' };
 }
 
-/**
- * The autopilot: drives the ship through the same input flags a player uses.
- * Priority: mine a vein we are parked on; head for the nearest uncharted
- * system; detour home when fuel is low; scan whenever something is in range.
- * Returns the input flags to apply this tick.
- */
-export function autopilotInput(state) {
-  const ship = state.ship;
-  const out = { left: false, right: false, thrust: false, brake: false, scan: false };
-  const speed = shipSpeed(ship);
-
-  // Mining: if we are slow and sitting on ore, stay put and let it load.
-  const vein = nearestVeinInRange(state);
-  if (vein && speed < MINE_MAX_SPEED) {
-    out.brake = speed > 40;
-    return out;
-  }
-
-  // Pick a destination.
-  let target = null;
-  const uncharted = state.world.systems.filter((s) => !s.charted);
-  if (state.fuel < 32 && uncharted.length > 0) {
-    // Low tank: home first, unless a system is closer than home.
-    const homeD = dist(ship.x, ship.y, state.world.station.x, state.world.station.y);
-    const near = nearestSystem(state, uncharted);
-    const sysD = near ? dist(ship.x, ship.y, near.x, near.y) : Infinity;
-    target = homeD <= sysD ? { x: state.world.station.x, y: state.world.station.y, stop: 90 } : near;
-  } else if (uncharted.length > 0) {
-    target = nearestSystem(state, uncharted);
-  } else {
-    // Everything charted: drift home and wait for the win screen.
-    target = { x: state.world.station.x, y: state.world.station.y, stop: 120 };
-  }
-  if (!target) return out;
-
-  const d = dist(ship.x, ship.y, target.x, target.y);
-  const stop = target.stop || CHART_RANGE * 0.75;
-  const want = angleTo(ship, target.x, target.y);
-  const diff = wrapAngle(want - ship.angle);
-  const turn = turnToward(ship.angle, want, 0.08);
-  if (turn < 0) out.left = true;
-  if (turn > 0) out.right = true;
-
-  // Slow down as we arrive; burn only when roughly facing the target.
-  if (d < stop + 60 && speed > 130) {
-    out.brake = true;
-  } else if (d > stop && Math.abs(diff) < 0.6) {
-    out.thrust = true;
-  }
-
-  // Scan when a star, a site or a planet is in reach.
-  if (state.scanCooldown <= 0 && state.fuel > 4) {
-    const nearStar = uncharted.some((s) => dist(ship.x, ship.y, s.x, s.y) <= CHART_RANGE);
-    const nearSite = state.world.systems.some((s) =>
-      s.sites.some((site) => !site.found && dist(ship.x, ship.y, site.x, site.y) <= 430),
-    );
-    if (nearStar || nearSite) out.scan = true;
-  }
-  return out;
-}
-
-function nearestSystem(state, systems) {
+function nearestOreField(G) {
   let best = null;
   let bestD = Infinity;
-  for (const s of systems) {
-    const d = dist(state.ship.x, state.ship.y, s.x, s.y);
-    if (d < bestD) {
-      bestD = d;
-      best = s;
-    }
+  for (const f of G.world.oreFields) {
+    const d = dist(G.ship.x, G.ship.y, f.x, f.y);
+    if (d < bestD) { bestD = d; best = f; }
   }
   return best;
 }
 
-function nearestVeinInRange(state) {
-  for (const vein of state.world.veins) {
-    if (vein.ore <= 0) continue;
-    if (dist(state.ship.x, state.ship.y, vein.x, vein.y) <= MINE_RANGE) return vein;
+// Velocity-matching steering: aim where we want to go, burn while the heading
+// and the velocity error agree, brake when arriving too hot.
+function steerToward(G, tx, ty, stopAt) {
+  const ship = G.ship;
+  const dx = tx - ship.x;
+  const dy = ty - ship.y;
+  const d = Math.hypot(dx, dy);
+  const ctl = { turn: 0, thrust: false, brake: false, aimAngle: null };
+  if (d < stopAt && shipSpeed(ship) < 42) {
+    ctl.brake = shipSpeed(ship) > 8;
+    return ctl;
   }
-  return null;
+  const cruise = 252;
+  const wantSpeed = clamp((d - stopAt) * 0.85, 26, cruise);
+  const wantVx = (dx / (d || 1)) * wantSpeed;
+  const wantVy = (dy / (d || 1)) * wantSpeed;
+  const errX = wantVx - ship.vx;
+  const errY = wantVy - ship.vy;
+  const err = Math.hypot(errX, errY);
+  ctl.aimAngle = Math.atan2(errY, errX);
+  const heading = Math.abs(angleDelta(ship.angle, ctl.aimAngle));
+  if (err > 24 && heading < 0.75 && ship.fuel > 0) ctl.thrust = true;
+  if (d < stopAt + 130 && shipSpeed(ship) > wantSpeed + 55) ctl.brake = true;
+  return ctl;
 }
 
-export { clamp };
+// One market action at a time while docked, in the order a surveyor would:
+// sell, refuel, repair, upgrade (tank, scanner, drive), then undock.
+function nextTradeStep(G) {
+  const ship = G.ship;
+  const st = ship.docked;
+  if (ship.ore > 0) return 'sell';
+  if (ship.fuel < ship.fuelCap - 1 && ship.credits >= Math.floor(ship.fuelCap - ship.fuel) * st.fuelPrice) return 'fuel';
+  if (ship.hull < 62 && ship.credits >= Math.floor(ship.hullCap - ship.hull) * st.repairPrice) return 'repair';
+  for (const id of ['scanner', 'tank', 'drive']) {
+    const prices = { tank: [120, 260], scanner: [100, 230], drive: [140, 300] };
+    const tier = ship.upgrades[id];
+    if (tier < 2 && ship.credits >= prices[id][tier] + 30) return 'up-' + id;
+  }
+  return 'undock';
+}

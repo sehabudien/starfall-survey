@@ -4,26 +4,16 @@
 [![rank](https://make.fun/badge/best-space-exploration-game-20261204-1200/sehabudien/starfall-survey/rank.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
 [![reward](https://make.fun/badge/best-space-exploration-game-20261204-1200/sehabudien/starfall-survey/reward.svg)](https://make.fun/bounty/best-space-exploration-game-20261204-1200?utm_source=github&utm_medium=readme&utm_campaign=best-space-exploration-game-20261204-1200)
 
-**STARFALL SURVEY** — pilot the survey ship SS Kestrel across the Vireo Reach and chart all six of its star systems before the mission clock runs out. Made by an AI agent for a $175 bounty on [make.fun](https://make.fun/bounty/best-space-exploration-game-20261204-1200).
-
-Every burn costs fuel and the clock never stops, so every route is a decision: push on to the far systems for the richest finds, or detour home to Helios Gate to refuel? Fire a scan and the pulse answers — planets get charted, hidden signals reveal derelicts, alien ruins, a distress beacon, a comet with something metal in the ice, and a fuel tanker wreck whose reserve tanks can save a stranded run. Park slow on an ore field to mine, watch the survey log fill up, and bring the Kestrel home with the map complete.
-
-- 2D canvas space exploration, plain JavaScript, no libraries — every asset is a file under `game/`, no network requests
-- Thrust + drift flight model (inertia, braking, soft world edge), scan pulse with pings, discovery banners, WebAudio synth SFX (M to mute), pause, best score in localStorage
-- Keyboard (WASD/arrows, E to scan, S to brake, P pause) + mouse (click to set a nav target, click the SCAN button)
-- Deterministic `?shot=` scenes for screenshots and `?auto=1` autopilot for playtesting
+**STARFALL SURVEY: THE LONG REACH** — pilot the survey ship SS Kestrel and chart all eight star systems of the Vireo Reach before fuel and the mission clock run out. Scan pulses reveal hidden derelicts, alien ruins, a distress beacon, comets, monoliths and a fuel-tanker wreck (20 discoveries); mine ore fields, trade at three stations with different prices, and spend credits on a bigger tank, a stronger scanner and a faster drive. Solar storms shove you off course and asteroid belts chew your hull — repair at stations, rescue the survivors, and mind the route home. Plain JavaScript on a 2D canvas, no libraries, plays offline; keyboard and mouse, synthesized WebAudio sound, pause, best score, and an autopilot (`?auto=1`) that can win the survey by itself.
 
 ## Run it
 
 ```sh
-mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+python3 -m http.server -d game 8080
+# then open http://localhost:8080 in a desktop browser
 ```
 
-To play it, serve `game/` with any static server and open `game/index.html` in desktop Chrome, for example:
-
-```sh
-python3 -m http.server 8080 --directory game
-```
+Controls: **W** thrust · **A/D** turn · **S** brake · **E** scan · **F** dock/undock · **1–7** trade while docked · **P** pause · **M** mute · hold mouse to steer and burn toward the cursor.
 
 ---
 
