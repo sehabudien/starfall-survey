@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>STARFALL SURVEY — chart the Vireo Reach</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: #04050c;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: 'Segoe UI', system-ui, sans-serif;
+  }
+  #game {
+    width: min(1280px, 100vw);
+    height: min(720px, 56.25vw);
+    max-height: 100vh;
+    display: block;
+    background: #05070f;
+    cursor: crosshair;
+    box-shadow: 0 0 60px rgba(90, 120, 255, 0.25);
+  }
+</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720"></canvas>
+<script type="module" src="src/main.js"></script>
+</body>
+</html>
